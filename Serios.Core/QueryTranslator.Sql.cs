@@ -929,6 +929,11 @@ namespace Serios.Core
                     item = args[0];
                 }
 
+                // Compiled with C# 14, array.Contains(x) binds to MemoryExtensions.Contains(span, x), so the
+                // array reaches us converted to a span. Undo that and handle it like Enumerable.Contains.
+                if (collection is not null)
+                    collection = UnwrapSpanConversion(collection);
+
                 if (collection is not null && item is not null)
                 {
                     // Another query, or a collection of the row: item IN (SELECT ...).
@@ -1054,6 +1059,33 @@ namespace Serios.Core
                 return Equal(a, b);
 
             return null;
+        }
+
+        /// <summary>
+        /// Turns an array that the C# 14 compiler converted to a Span or ReadOnlySpan (first-class span
+        /// conversions) back into the array. A span cannot be evaluated or enumerated by the
+        /// translator, so any other span expression is reported as unsupported. An expression that is
+        /// not a span is returned unchanged. The span types are matched by name because System.Memory
+        /// is not referenced on every target framework.
+        /// </summary>
+        /// <param name="collection">The collection expression of a Contains call.</param>
+        private static Expression UnwrapSpanConversion(Expression collection)
+        {
+            var type = collection.Type;
+            if (!type.IsGenericType || type.Namespace != "System" || (type.Name != "ReadOnlySpan`1" && type.Name != "Span`1"))
+                return collection;
+
+            if (collection is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } convert &&
+                convert.Operand.Type.IsArray)
+                return convert.Operand;
+
+            if (collection is MethodCallExpression { Method.Name: "op_Implicit", Arguments.Count: 1 } call &&
+                call.Arguments[0].Type.IsArray)
+                return call.Arguments[0];
+
+            throw new NotSupportedException(
+                $"'{collection}' is a span, which cannot be used for an IN clause. Pass an array or a List instead, " +
+                "or call Enumerable.Contains(array, value) explicitly.");
         }
 
         /// <summary>"x IN (@a, @b, ...)" for a list evaluated now.</summary>
