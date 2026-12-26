@@ -11,9 +11,12 @@ namespace Serios.Core
     /// </summary>
     public sealed class ChangeConflictException : Exception
     {
+        /// <summary>The message of a single conflict, before any hint is added.</summary>
+        internal const string StandardMessage = "Row was not found or was changed by another process since it was loaded.";
+
         /// <summary>Initializes the exception with the standard single-conflict message.</summary>
         public ChangeConflictException()
-            : base("Row was not found or was changed by another process since it was loaded.")
+            : base(StandardMessage)
         {
         }
 
