@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Library</OutputType>
+		<TargetFrameworks>net472;net8.0</TargetFrameworks>
+		<!-- net8.0 is the oldest modern target. It went out of Microsoft support on November 10, 2026, so end-of-life checking stays off. -->
+		<CheckEolTargetFramework>false</CheckEolTargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<LangVersion>10.0</LangVersion>
+
+		<!-- Version: bump this for every release. Published versions can't be overwritten. -->
+		<Version>3.0.0</Version>
+		<AssemblyVersion>3.0.0</AssemblyVersion>
+		<FileVersion>3.0.0</FileVersion>
+	</PropertyGroup>
+
+	<!-- NuGet package metadata -->
+	<PropertyGroup>
+		<PackageId>Serios.Core</PackageId>
+		<Authors>Marois Consulting</Authors>
+		<Company>Marois Consulting</Company>
+		<Copyright>Copyright (c) 2026 Marois Consulting</Copyright>
+		<Description>A lightweight, attribute-driven object/relational mapper for SQL Server modelled on LINQ to SQL's DataContext and mapped with standard System.ComponentModel.DataAnnotations attributes: snapshot change tracking, SubmitChanges, EntityRef/EntitySet relationships, composite and natural keys, optimistic concurrency, stored-procedure overrides and SQL logging.</Description>
+		<PackageTags>orm;sql-server;datacontext;linq-to-sql;change-tracking;serios</PackageTags>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<PackageProjectUrl>https://github.com/MaroisConsulting/Serios.Core</PackageProjectUrl>
+		<RepositoryUrl>https://github.com/MaroisConsulting/Serios.Core</RepositoryUrl>
+		<RepositoryType>git</RepositoryType>
+
+		<!-- XML docs ship with the package so IntelliSense works; don't warn about undocumented members -->
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+		<NoWarn>$(NoWarn);CS1591</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="..\README.md" Pack="true" PackagePath="\" />
+	</ItemGroup>
+
+	<!-- On .NET Framework the DataAnnotations attributes live in a framework assembly the SDK doesn't reference by default.
+	     On net8.0 they are part of the shared framework, so nothing extra is needed. -->
+	<ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+		<Reference Include="System.ComponentModel.DataAnnotations" />
+		<!-- TransactionScope support (DataContext joins an ambient transaction) -->
+		<Reference Include="System.Transactions" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="Serios.Core.Tests" />
+	</ItemGroup>
+
+	<!-- The only dependency the runtime actually uses -->
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.0" />
+	</ItemGroup>
+
+</Project>
