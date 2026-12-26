@@ -5,7 +5,7 @@
 		<CheckEolTargetFramework>false</CheckEolTargetFramework>
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
-		<LangVersion>10.0</LangVersion>
+		<LangVersion Condition="'$(MSBuildRuntimeType)' == 'Core'">14.0</LangVersion>
 		<IsPackable>false</IsPackable>
 	</PropertyGroup>
 
