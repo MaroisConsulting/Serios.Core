@@ -52,7 +52,7 @@
 
 	<!-- The only dependency the runtime actually uses -->
 	<ItemGroup>
-		<PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.0" />
+		<PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.6" />
 	</ItemGroup>
 
 </Project>
