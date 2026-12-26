@@ -1983,9 +1983,10 @@ namespace Serios.Core
                     // in-memory side effects and rolls the transaction back.
                     ChangeConflicts.Fill(conflicts);
 
+                    var hint = DateTimeConflictHint(conflicts.Select(c => c.Object));
                     throw attempted <= 1
-                        ? new ChangeConflictException()
-                        : new ChangeConflictException($"{conflicts.Count} of {attempted} updates failed.");
+                        ? new ChangeConflictException(ChangeConflictException.StandardMessage + hint)
+                        : new ChangeConflictException($"{conflicts.Count} of {attempted} updates failed." + hint);
                 }
 
                 ownedTx?.Commit();
@@ -3270,6 +3271,37 @@ namespace Serios.Core
             }
 
             return string.Join(" AND ", clauses);
+        }
+
+        /// <summary>
+        /// A sentence to add to a conflict message when a DateTime column took
+        /// part in the concurrency check without a [Column(TypeName)]: such a
+        /// value is sent as datetime2, so for a SQL Server datetime or
+        /// smalldatetime column it can fail to match what the column holds,
+        /// and the statement then looks like a conflict although nobody
+        /// changed the row. The sentence names those columns. Returns an empty
+        /// string when there are none, so the message is left as it was.
+        /// </summary>
+        /// <param name="entities">The entities whose statements affected no row.</param>
+        private static string DateTimeConflictHint(IEnumerable<BaseEntity> entities)
+        {
+            var columns = new SortedSet<string>(StringComparer.Ordinal);
+
+            foreach (var entity in entities)
+            {
+                foreach (var check in entity.GetUpdateCheckValues())
+                {
+                    var type = Nullable.GetUnderlyingType(check.Key.PropertyType) ?? check.Key.PropertyType;
+                    if (check.Value is not null && type == typeof(DateTime) && EntityMapping.GetDbType(check.Key) is null)
+                        columns.Add($"{entity.GetType().Name}.{check.Key.Name}");
+                }
+            }
+
+            return columns.Count == 0
+                ? ""
+                : " If no one else changed the row, the cause may be a DateTime column that is a SQL Server datetime or " +
+                  "smalldatetime: it is compared as datetime2 unless the property has [Column(TypeName = \"datetime\")]. " +
+                  $"DateTime columns checked: {string.Join(", ", columns)}.";
         }
 
         /// <summary>
