@@ -536,6 +536,28 @@ var rows = dc.Where<Customer>(c => c.Region == region && c.Active);
 
 The condition is translated to SQL with parameters (values are never concatenated). Supported: `== != < <= > >=`, `&& || !`, null checks, bool columns, string `Contains/StartsWith/EndsWith/IsNullOrEmpty`, and `Contains` on a list or array (`IN`, max 1000 items). Anything else throws `NotSupportedException`; use `Query<T>` for those.
 
+#### Async queries
+
+Every way of reading has an async twin that waits for the database without holding a thread:
+
+```csharp
+var east    = await dc.GetTable<Customer>().Where(c => c.Region == "East").ToListAsync(ct);
+var ann     = await dc.GetTable<Customer>().FirstOrDefaultAsync(c => c.Name == "Ann", ct);
+var count   = await dc.GetTable<Customer>().CountAsync(c => c.Active, ct);
+var total   = await dc.GetTable<OrderHeader>().SumAsync(o => o.Total, ct);
+var byKey   = await dc.FindAsync<Customer>(5);
+var rows    = await dc.ExecuteQueryAsync<Customer>("SELECT * FROM Customer WHERE Region = {0}", "East");
+```
+
+The operators are extension methods in `Serios.Core` (`QueryableAsyncExtensions`): `ToListAsync`, `ToArrayAsync`, `First`/`FirstOrDefault`/`Single`/`SingleOrDefaultAsync`, `CountAsync`, `LongCountAsync`, `AnyAsync`, `AllAsync`, `ContainsAsync`, `MinAsync`, `MaxAsync`, `SumAsync` and `AverageAsync`. They accept an optional `CancellationToken`, give the same results as the synchronous operators (the same SQL is built), and throw `InvalidOperationException` when called on an `IQueryable<T>` that did not come from a `DataContext`. On the context: `FindAsync`, `WhereAsync` and `ExecuteQueryAsync`.
+
+Things to know:
+
+- A context is not thread-safe. Await one operation before starting the next on the same context.
+- Rows that **load options** (`LoadWith`, `AssociateWith`) fetch, and **navigation properties that load lazily**, are still read synchronously. For fully non-blocking reads, project what you need in the query itself.
+- To run async queries inside a `TransactionScope`, create the scope with `TransactionScopeAsyncFlowOption.Enabled`, or the transaction does not follow the code past an `await`.
+- `SubmitChanges` has no async version yet.
+
 #### Identity map
 
 A context keeps one instance per row. Loading the same row again by any route returns the same object. The object you already have is **never** altered by a later query, whether or not it has unsaved changes, as in LINQ to SQL: everything read through one context stays consistent, and a save is checked against the values you actually saw. To pick up what the database holds now, call `dc.Refresh(entity)` (or `dc.Refresh(RefreshMode, entity)` to keep your changes), or use a new context.

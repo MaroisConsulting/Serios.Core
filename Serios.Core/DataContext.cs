@@ -298,6 +298,8 @@ namespace Serios.Core
         {
             ThrowIfDisposed();
 
+            var ambient = System.Transactions.Transaction.Current;
+
             if (_conn.State == ConnectionState.Closed)
             {
                 _conn.Open();
@@ -305,8 +307,21 @@ namespace Serios.Core
                 _enlistedIn = null;
             }
 
-            var ambient = System.Transactions.Transaction.Current;
+            return BeginLease(ambient);
+        }
 
+        /// <summary>
+        /// The part of <see cref="UseConnection"/> that follows opening the
+        /// connection, shared with its async twin: enlists the connection in
+        /// the ambient transaction, if there is one, and counts the operation.
+        /// </summary>
+        /// <param name="ambient">
+        /// The ambient transaction, read before the connection was opened (an
+        /// async operation reads it before its first await, which is the one
+        /// place it is certain to be the caller's).
+        /// </param>
+        private ConnectionLease BeginLease(System.Transactions.Transaction? ambient)
+        {
             if (ambient is null)
             {
                 _enlistedIn = null;
@@ -495,7 +510,25 @@ namespace Serios.Core
         /// <exception cref="ArgumentException">The wrong number of key values was given.</exception>
         public T? Find<T>(params object[] keyValues) where T : BaseEntity, new()
         {
+            using var cmd = BuildFindCommand<T>(keyValues, out var tracked);
+
+            return cmd is null ? tracked : ReadEntities<T>(cmd).FirstOrDefault();
+        }
+
+        /// <summary>
+        /// The checks and the lookup in the identity map that <see cref="Find{T}"/>
+        /// and <see cref="FindAsync{T}(object[], CancellationToken)"/> share, and the SELECT
+        /// they run when the row is not tracked. Returns null, with the
+        /// tracked entity (or null) in <paramref name="tracked"/>, when no
+        /// query is needed. The caller disposes the command.
+        /// </summary>
+        /// <typeparam name="T">Entity type.</typeparam>
+        /// <param name="keyValues">The key value(s).</param>
+        /// <param name="tracked">The entity this context already tracks under the key, if any.</param>
+        private IDbCommand? BuildFindCommand<T>(object[] keyValues, out T? tracked) where T : BaseEntity, new()
+        {
             ThrowIfDisposed();
+            tracked = null;
 
             var meta = EntityMetadata.For(typeof(T));
             var keyProps = meta.EffectiveKeyProperties;
@@ -513,25 +546,36 @@ namespace Serios.Core
                 converted[i] = ValueConverter.ConvertValue(keyValues[i], keyProps[i].PropertyType);
 
             if (ObjectTrackingEnabled && _identityMap.TryGetValue(new EntityKey(meta.IdentityType, converted), out var existing))
-                return existing as T;     // null if the row was loaded as another type of the hierarchy
-
-            using var cmd = CreateCommand();
-            var clauses = new List<string>();
-            for (int i = 0; i < keyProps.Count; i++)
             {
-                var paramName = $"@key_{keyProps[i].Name}";
-                clauses.Add($"{meta.Column(keyProps[i])} = {paramName}");
-                AddParameter(cmd, paramName, converted[i]);
+                tracked = existing as T;     // null if the row was loaded as another type of the hierarchy
+                return null;
             }
 
-            var filter = InheritanceFilter(meta, cmd);
-            if (filter is not null)
-                clauses.Add(filter);
+            var cmd = CreateCommand();
+            try
+            {
+                var clauses = new List<string>();
+                for (int i = 0; i < keyProps.Count; i++)
+                {
+                    var paramName = $"@key_{keyProps[i].Name}";
+                    clauses.Add($"{meta.Column(keyProps[i])} = {paramName}");
+                    AddParameter(cmd, paramName, converted[i]);
+                }
 
-            cmd.CommandText = $"SELECT * FROM {meta.TableName} WHERE {string.Join(" AND ", clauses)}";
-            cmd.CommandType = CommandType.Text;
+                var filter = InheritanceFilter(meta, cmd);
+                if (filter is not null)
+                    clauses.Add(filter);
 
-            return ReadEntities<T>(cmd).FirstOrDefault();
+                cmd.CommandText = $"SELECT * FROM {meta.TableName} WHERE {string.Join(" AND ", clauses)}";
+                cmd.CommandType = CommandType.Text;
+
+                return cmd;
+            }
+            catch
+            {
+                cmd.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
