@@ -76,6 +76,20 @@ namespace Serios.Core
         /// <param name="expression">The query.</param>
         internal List<T> ExecuteSequence<T>(Expression expression) =>
             new QueryTranslator(Context).ExecuteSequence<T>(expression);
+
+        /// <summary>Runs a query that returns a sequence without blocking the thread, and returns its rows.</summary>
+        /// <typeparam name="T">The element type.</typeparam>
+        /// <param name="expression">The query.</param>
+        /// <param name="cancellationToken">Cancels the query.</param>
+        internal Task<List<T>> ExecuteSequenceAsync<T>(Expression expression, CancellationToken cancellationToken) =>
+            new QueryTranslator(Context).ExecuteSequenceAsync<T>(expression, cancellationToken);
+
+        /// <summary>Runs a terminal operator (First, Count, Sum, ...) without blocking the thread.</summary>
+        /// <typeparam name="TResult">The operator's result type.</typeparam>
+        /// <param name="expression">The query.</param>
+        /// <param name="cancellationToken">Cancels the query.</param>
+        internal Task<TResult> ExecuteTerminalAsync<TResult>(Expression expression, CancellationToken cancellationToken) =>
+            new QueryTranslator(Context).ExecuteScalarAsync<TResult>(expression, cancellationToken);
     }
 
     /// <summary>
@@ -577,6 +591,78 @@ namespace Serios.Core
         /// <param name="expression">The query.</param>
         internal TResult ExecuteScalar<TResult>(Expression expression)
         {
+            var plan = PlanTerminal<TResult>(expression);
+
+            if (plan.Immediate is not null)
+                return plan.Immediate();
+
+            return plan.FromRows is not null
+                ? plan.FromRows(_context.ReadQuery<TResult>(plan.Command!))
+                : plan.FromValue!(_context.ExecuteQueryScalar(plan.Command!));
+        }
+
+        /// <summary>
+        /// <see cref="ExecuteScalar{TResult}"/> without blocking the thread on the database. The translation is
+        /// the same code; only the way the command runs differs. Operators that are answered without a query
+        /// (a row the context already tracks) or that group in memory run as the synchronous method does.
+        /// </summary>
+        /// <typeparam name="TResult">The operator's result type.</typeparam>
+        /// <param name="expression">The query.</param>
+        /// <param name="cancellationToken">Cancels the query.</param>
+        internal async Task<TResult> ExecuteScalarAsync<TResult>(Expression expression, CancellationToken cancellationToken)
+        {
+            var plan = PlanTerminal<TResult>(expression);
+
+            if (plan.Immediate is not null)
+                return plan.Immediate();
+
+            if (plan.FromRows is not null)
+                return plan.FromRows(await _context.ReadQueryAsync<TResult>(plan.Command!, cancellationToken).ConfigureAwait(false));
+
+            return plan.FromValue!(await _context.ExecuteQueryScalarAsync(plan.Command!, cancellationToken).ConfigureAwait(false));
+        }
+
+        /// <summary>Translates and runs a query that returns a sequence, without blocking the thread on the database.</summary>
+        /// <typeparam name="T">The element type.</typeparam>
+        /// <param name="expression">The query.</param>
+        /// <param name="cancellationToken">Cancels the query.</param>
+        internal async Task<List<T>> ExecuteSequenceAsync<T>(Expression expression, CancellationToken cancellationToken)
+        {
+            var model = Translate(expression);
+
+            // Groups made in memory read their rows through the synchronous path.
+            if (NeedsGroupsInMemory(model))
+                return RunGroupsInMemory(model).Cast<T>().ToList();
+
+            return await _context.ReadQueryAsync<T>(BuildSequence(model), cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// How to answer a terminal operator: either the answer itself (<see cref="Immediate"/>), or a command to
+        /// run and a function that turns what it returns - its rows, or one value - into the answer. Splitting the
+        /// translation from the running is what lets the synchronous and asynchronous methods share it.
+        /// </summary>
+        /// <typeparam name="TResult">The operator's result type.</typeparam>
+        private sealed class TerminalPlan<TResult>
+        {
+            /// <summary>Answers without a query, or (for groups made in memory) runs its own queries; null if a command is to run.</summary>
+            public Func<TResult>? Immediate;
+
+            /// <summary>The command to run.</summary>
+            public QueryCommand? Command;
+
+            /// <summary>Turns the rows of <see cref="Command"/> into the answer, if the command returns rows.</summary>
+            public Func<List<TResult>, TResult>? FromRows;
+
+            /// <summary>Turns the value <see cref="Command"/> returns into the answer, if it returns one value.</summary>
+            public Func<object?, TResult>? FromValue;
+        }
+
+        /// <summary>Translates a terminal operator into the plan for answering it.</summary>
+        /// <typeparam name="TResult">The operator's result type.</typeparam>
+        /// <param name="expression">The query.</param>
+        private TerminalPlan<TResult> PlanTerminal<TResult>(Expression expression)
+        {
             if (expression is not MethodCallExpression call || call.Method.DeclaringType != typeof(Queryable))
                 throw Unsupported(expression);
 
@@ -590,7 +676,7 @@ namespace Serios.Core
             // table.Single(x => x.Key == value): answered from the identity map
             // when the context already tracks that row, as in LINQ to SQL.
             if (name is "First" or "FirstOrDefault" or "Single" or "SingleOrDefault" && FindTrackedByKey(call) is { } tracked)
-                return (TResult)(object)tracked;
+                return new TerminalPlan<TResult> { Immediate = () => (TResult)(object)tracked };
 
             var model = Translate(call.Arguments[0]);
 
@@ -601,16 +687,23 @@ namespace Serios.Core
             // Groups made in memory: the operator runs in memory on them too.
             if (NeedsGroupsInMemory(model))
             {
-                var results = RunGroupsInMemory(model);
-                var elementType = model.Body.Type;
-                var queryable = typeof(Queryable).GetMethods()
-                    .First(m => m.Name == nameof(Queryable.AsQueryable) && m.IsGenericMethodDefinition)
-                    .MakeGenericMethod(elementType)
-                    .Invoke(null, new object[] { CastList(results, elementType) })!;
+                var groupedModel = model;
+                return new TerminalPlan<TResult>
+                {
+                    Immediate = () =>
+                    {
+                        var results = RunGroupsInMemory(groupedModel);
+                        var elementType = groupedModel.Body.Type;
+                        var queryable = typeof(Queryable).GetMethods()
+                            .First(m => m.Name == nameof(Queryable.AsQueryable) && m.IsGenericMethodDefinition)
+                            .MakeGenericMethod(elementType)
+                            .Invoke(null, new object[] { CastList(results, elementType) })!;
 
-                var arguments = new List<Expression> { Expression.Constant(queryable, typeof(IQueryable<>).MakeGenericType(elementType)) };
-                arguments.AddRange(call.Arguments.Skip(1));
-                return (TResult)Expression.Lambda(Expression.Call(call.Method, arguments)).Compile().DynamicInvoke()!;
+                        var arguments = new List<Expression> { Expression.Constant(queryable, typeof(IQueryable<>).MakeGenericType(elementType)) };
+                        arguments.AddRange(call.Arguments.Skip(1));
+                        return (TResult)Expression.Lambda(Expression.Call(call.Method, arguments)).Compile().DynamicInvoke()!;
+                    },
+                };
             }
 
             switch (name)
@@ -630,13 +723,16 @@ namespace Serios.Core
                     int limit = name.StartsWith("First", StringComparison.Ordinal) ? 1 : 2;
                     model.Take = model.Take is int take ? Math.Min(take, limit) : limit;
 
-                    var rows = _context.ReadQuery<TResult>(BuildSequence(model));
-                    return name switch
+                    return new TerminalPlan<TResult>
                     {
-                        "First" => rows.First(),
-                        "FirstOrDefault" => rows.FirstOrDefault()!,
-                        "Single" => rows.Single(),
-                        _ => rows.SingleOrDefault()!,
+                        Command = BuildSequence(model),
+                        FromRows = rows => name switch
+                        {
+                            "First" => rows.First(),
+                            "FirstOrDefault" => rows.FirstOrDefault()!,
+                            "Single" => rows.Single(),
+                            _ => rows.SingleOrDefault()!,
+                        },
                     };
                 }
 
@@ -646,8 +742,11 @@ namespace Serios.Core
                     if (call.Arguments.Count == 2)
                         model = Where(model, Lambda(call.Arguments[1]), name);
 
-                    var count = _context.ExecuteQueryScalar(BuildCount(model));
-                    return (TResult)ValueConverter.ConvertValue(count, typeof(TResult))!;
+                    return new TerminalPlan<TResult>
+                    {
+                        Command = BuildCount(model),
+                        FromValue = count => (TResult)ValueConverter.ConvertValue(count, typeof(TResult))!,
+                    };
                 }
 
                 case "Any":
@@ -655,7 +754,11 @@ namespace Serios.Core
                     if (call.Arguments.Count == 2)
                         model = Where(model, Lambda(call.Arguments[1]), name);
 
-                    return (TResult)(object)Exists(model);
+                    return new TerminalPlan<TResult>
+                    {
+                        Command = BuildExists(model),
+                        FromValue = found => (TResult)(object)ExistsResult(found),
+                    };
                 }
 
                 case "All":
@@ -666,7 +769,12 @@ namespace Serios.Core
 
                     var predicate = Substitute(Lambda(call.Arguments[1]), model.Body);
                     AddCondition(model, Expression.Not(predicate));
-                    return (TResult)(object)!Exists(model);
+
+                    return new TerminalPlan<TResult>
+                    {
+                        Command = BuildExists(model),
+                        FromValue = found => (TResult)(object)!ExistsResult(found),
+                    };
                 }
 
                 case "Contains":
@@ -677,14 +785,23 @@ namespace Serios.Core
 
                     var item = call.Arguments[1];
                     AddCondition(model, Expression.Equal(model.Body, item.Type == model.Body.Type ? item : Expression.Convert(item, model.Body.Type)));
-                    return (TResult)(object)Exists(model);
+
+                    return new TerminalPlan<TResult>
+                    {
+                        Command = BuildExists(model),
+                        FromValue = found => (TResult)(object)ExistsResult(found),
+                    };
                 }
 
                 case "Sum":
                 case "Min":
                 case "Max":
                 case "Average":
-                    return Aggregate<TResult>(model, name, call.Arguments.Count == 2 ? Lambda(call.Arguments[1]) : null);
+                    return new TerminalPlan<TResult>
+                    {
+                        Command = BuildAggregate(model, name, call.Arguments.Count == 2 ? Lambda(call.Arguments[1]) : null),
+                        FromValue = result => AggregateResult<TResult>(result, name),
+                    };
             }
 
             throw Unsupported(call);
@@ -1681,21 +1798,24 @@ namespace Serios.Core
             return new QueryCommand("SELECT COUNT(*) FROM (" + inner + ") AS [q]", _parameters, null);
         }
 
-        /// <summary>Runs SELECT CASE WHEN EXISTS (...) for a query.</summary>
+        /// <summary>Builds SELECT CASE WHEN EXISTS (...) for a query.</summary>
         /// <param name="model">The query.</param>
-        private bool Exists(QueryModel model)
+        private QueryCommand BuildExists(QueryModel model)
         {
             _parameters = new List<KeyValuePair<string, object?>>();
 
             // DISTINCT does not change whether there is a row; an ordering only matters with paging.
             var inner = SelectStatement(model, "1 AS [c0]", false, includeOrdering: model.IsPaged);
-            var result = _context.ExecuteQueryScalar(new QueryCommand("SELECT CASE WHEN EXISTS (" + inner + ") THEN 1 ELSE 0 END", _parameters, null));
-
-            return Convert.ToInt32(result, System.Globalization.CultureInfo.InvariantCulture) != 0;
+            return new QueryCommand("SELECT CASE WHEN EXISTS (" + inner + ") THEN 1 ELSE 0 END", _parameters, null);
         }
 
+        /// <summary>Reads the value <see cref="BuildExists"/>'s command returns.</summary>
+        /// <param name="result">The value the command returned.</param>
+        private static bool ExistsResult(object? result) =>
+            Convert.ToInt32(result, System.Globalization.CultureInfo.InvariantCulture) != 0;
+
         /// <summary>
-        /// Runs Sum, Min, Max or Average over a value. As in LINQ to SQL, an
+        /// Builds Sum, Min, Max or Average over a value. As in LINQ to SQL, an
         /// aggregate with no rows to work on is NULL, which throws for a
         /// non-nullable result type: cast the value to a nullable type
         /// (<c>Sum(x =&gt; (int?)x.Qty)</c>) to get null instead.
@@ -1704,7 +1824,7 @@ namespace Serios.Core
         /// <param name="model">The query.</param>
         /// <param name="name">The operator: Sum, Min, Max or Average.</param>
         /// <param name="selector">The value selector, or null to aggregate the query's own elements.</param>
-        private TResult Aggregate<TResult>(QueryModel model, string name, LambdaExpression? selector)
+        private QueryCommand BuildAggregate(QueryModel model, string name, LambdaExpression? selector)
         {
             if (selector is not null && model.Distinct)
                 model = Wrap(model);
@@ -1732,8 +1852,18 @@ namespace Serios.Core
                 sql = "SELECT " + AggregateSql(name, "[q].[v]", value.Type) + " FROM (" + inner + ") AS [q]";
             }
 
-            var result = _context.ExecuteQueryScalar(new QueryCommand(sql, _parameters, null));
+            return new QueryCommand(sql, _parameters, null);
+        }
 
+        /// <summary>
+        /// Reads the value an aggregate's command returns. As in LINQ to SQL, an aggregate with no
+        /// rows to work on is NULL, which throws for a non-nullable result type.
+        /// </summary>
+        /// <typeparam name="TResult">The aggregate's result type.</typeparam>
+        /// <param name="result">The value the command returned.</param>
+        /// <param name="name">The operator: Sum, Min, Max or Average.</param>
+        private static TResult AggregateResult<TResult>(object? result, string name)
+        {
             if (result is null || result is DBNull)
             {
                 if (default(TResult) is not null)

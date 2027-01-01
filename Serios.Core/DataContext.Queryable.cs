@@ -303,59 +303,101 @@ namespace Serios.Core
 
             using var cmd = CreateQueryCommand(query);
 
+            QueryRows<T> read;
+            using (UseConnection())
+            {
+                LogCommand(cmd);
+                using var reader = cmd.ExecuteReader();
+
+                read = ReadQueryRows<T>(reader, query);
+            }
+
+            return FinishQuery(read, query);
+        }
+
+        /// <summary>
+        /// The rows of a query as they come off the reader, before load
+        /// options and the projection are applied. Which members are filled
+        /// depends on whether the query has a projection plan.
+        /// </summary>
+        /// <typeparam name="T">The element type.</typeparam>
+        private sealed class QueryRows<T>
+        {
+            /// <summary>The materialised elements, for a query with no projection plan.</summary>
+            public List<T>? Elements;
+
+            /// <summary>The column values and entities of each row, for a query with a plan.</summary>
+            public List<(object?[] Values, BaseEntity?[] Entities)>? Rows;
+
+            /// <summary>Every entity the rows loaded, for a query with a plan.</summary>
+            public List<BaseEntity>? Loaded;
+        }
+
+        /// <summary>
+        /// Reads every row of a query's result set. The reader can be the
+        /// database's, or a <see cref="BufferedDataReader"/> that an async
+        /// query has already filled.
+        /// </summary>
+        /// <typeparam name="T">The element type.</typeparam>
+        /// <param name="reader">The reader, before its first row.</param>
+        /// <param name="query">The translated query.</param>
+        private QueryRows<T> ReadQueryRows<T>(IDataReader reader, QueryCommand query)
+        {
             if (query.Plan is null)
             {
-                List<T> entities;
-                using (UseConnection())
-                {
-                    LogCommand(cmd);
-                    using var reader = cmd.ExecuteReader();
-
-                    var read = ReadAny<T>(reader);
-                    entities = read as List<T> ?? read.ToList();
-                }
-
-                ApplyLoadOptions(entities.OfType<BaseEntity>());
-                return entities;
+                var read = ReadAny<T>(reader);
+                return new QueryRows<T> { Elements = read as List<T> ?? read.ToList() };
             }
 
             var plan = query.Plan;
             var rows = new List<(object?[] Values, BaseEntity?[] Entities)>();
             var loaded = new List<BaseEntity>();
 
-            using (UseConnection())
+            var readers = CreateEntityReaders(reader, plan);
+
+            while (reader.Read())
             {
-                LogCommand(cmd);
-                using var reader = cmd.ExecuteReader();
+                var values = new object?[plan.ColumnCount];
+                for (int i = 0; i < values.Length; i++)
+                    values[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
 
-                var readers = CreateEntityReaders(reader, plan);
-
-                while (reader.Read())
+                var entities = new BaseEntity?[plan.SourceCount];
+                foreach (var (source, read) in readers)
                 {
-                    var values = new object?[plan.ColumnCount];
-                    for (int i = 0; i < values.Length; i++)
-                        values[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-
-                    var entities = new BaseEntity?[plan.SourceCount];
-                    foreach (var (source, read) in readers)
-                    {
-                        var entity = read(reader);
-                        entities[source] = entity;
-                        if (entity is not null)
-                            loaded.Add(entity);
-                    }
-
-                    rows.Add((values, entities));
+                    var entity = read(reader);
+                    entities[source] = entity;
+                    if (entity is not null)
+                        loaded.Add(entity);
                 }
 
-                _hasQueried = true;
+                rows.Add((values, entities));
             }
 
-            ApplyLoadOptions(loaded);
+            _hasQueried = true;
+            return new QueryRows<T> { Rows = rows, Loaded = loaded };
+        }
 
-            var projector = (Func<object?[], BaseEntity?[], T>)plan.Projector;
-            var results = new List<T>(rows.Count);
-            foreach (var (values, entities) in rows)
+        /// <summary>
+        /// What follows reading the rows, once the reader is no longer in
+        /// use: the load options (which run further queries) and the
+        /// projection (which may read navigation properties).
+        /// </summary>
+        /// <typeparam name="T">The element type.</typeparam>
+        /// <param name="read">The rows read.</param>
+        /// <param name="query">The translated query.</param>
+        private List<T> FinishQuery<T>(QueryRows<T> read, QueryCommand query)
+        {
+            if (read.Elements is not null)
+            {
+                ApplyLoadOptions(read.Elements.OfType<BaseEntity>());
+                return read.Elements;
+            }
+
+            ApplyLoadOptions(read.Loaded!);
+
+            var projector = (Func<object?[], BaseEntity?[], T>)query.Plan!.Projector;
+            var results = new List<T>(read.Rows!.Count);
+            foreach (var (values, entities) in read.Rows)
                 results.Add(projector(values, entities));
 
             return results;
