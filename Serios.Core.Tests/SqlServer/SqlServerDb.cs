@@ -127,6 +127,9 @@ namespace Serios.Core.Tests.SqlServer
               INSERT INTO AuditLog (CustomerName) SELECT Name FROM inserted",
             "CREATE TABLE OrderHeader (OrderId INT IDENTITY(1,1) PRIMARY KEY, CustomerId INT NULL REFERENCES Customer (CustomerId), Total DECIMAL(18,2) NOT NULL)",
             "CREATE TABLE Meeting (MeetingId INT IDENTITY(1,1) PRIMARY KEY, Name NVARCHAR(100) NOT NULL, StartsOn DATETIME NOT NULL)",
+            "CREATE TABLE SlowItem (SlowId INT IDENTITY(1,1) PRIMARY KEY, Name NVARCHAR(50) NOT NULL)",
+            @"CREATE TRIGGER SlowItem_Wait ON SlowItem AFTER INSERT AS
+              WAITFOR DELAY '00:00:02'",
             "INSERT INTO Customer (Name, Region, Active, [Rank]) VALUES ('Ann','East',1,1),('Bob','West',0,NULL),('Cy','East',1,3)",
         };
     }

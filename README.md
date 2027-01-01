@@ -556,7 +556,7 @@ Things to know:
 - A context is not thread-safe. Await one operation before starting the next on the same context.
 - Rows that **load options** (`LoadWith`, `AssociateWith`) fetch, and **navigation properties that load lazily**, are still read synchronously. For fully non-blocking reads, project what you need in the query itself.
 - To run async queries inside a `TransactionScope`, create the scope with `TransactionScopeAsyncFlowOption.Enabled`, or the transaction does not follow the code past an `await`.
-- `SubmitChanges` has no async version yet.
+- Saving has an async twin too: `await dc.SubmitChangesAsync(ct)` (and `SubmitChangesAsync(ConflictMode, ct)`). It works out the changes and sends the statements exactly as `SubmitChanges` does, batched as `BatchSize` says, and commits or rolls back the transaction it starts without blocking. Overridden `InsertX`/`UpdateX`/`DeleteX` methods, stored-procedure mappings and your `OnValidate` hooks run synchronously, and a derived context that overrides `SubmitChanges(ConflictMode)` is not called by it. Cancelling rolls the save back.
 
 #### Identity map
 
@@ -642,6 +642,18 @@ What happens for each kind of key:
 | Single `[Key]` with `[DatabaseGenerated(None)]`, or a `Guid`/`string` key | key column **included** with your value | nothing to read back |
 | Composite (two or more `[Key]`) | **all** key columns included | nothing to read back |
 | No `[Key]` at all (legacy entity) | assumes a generated key named `{TypeName}_ID` | value read back into that property |
+
+#### Saving in batches
+
+`SubmitChanges` sends runs of inserts, updates or deletes that do not depend on each other as one command instead of one round trip per row. On SQL Server this is on by default, 100 statements to a command (and never more than 2,000 parameters, under SQL Server's limit of 2,100):
+
+```csharp
+dc.BatchSize = 250;   // the most statements in one command; 1 turns batching off
+```
+
+Generated keys, concurrency checks and conflicts work as they do row by row: each inserted entity gets its own key, and a conflict names the entity that caused it. Rows that cannot join a batch are saved one at a time: entities with an `InsertX`/`UpdateX`/`DeleteX` override or a stored-procedure mapping, entities with columns the database generates that are read back after the write (`[Timestamp]`, computed columns), and an insert whose key a later insert in the same run needs.
+
+For another database, batching is off unless you turn it on: the provider must accept several statements in one command. Override `GetGeneratedKeySql()` and `GetRowCountSql()` (SQLite: `SELECT last_insert_rowid()` and `SELECT changes()`) and set `BatchSize`, or override `DefaultBatchSize`.
 
 ### 6. Update rows
 
