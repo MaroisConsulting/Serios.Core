@@ -531,6 +531,17 @@ namespace Serios.Core.Tests
     {
         public TestContext(System.Data.IDbConnection connection, bool ownsConnection = false) : base(connection, ownsConnection) { }
         protected override string GetGeneratedKeySql() => "SELECT last_insert_rowid()";
+        protected override string GetRowCountSql() => "SELECT changes()";
+
+        /// <summary>
+        /// Saves are not batched unless a test asks for it (BatchSize), so the tests that read the SQL log see one
+        /// statement per row. To run the whole suite with batching, set the environment variable
+        /// SERIOS_TEST_BATCHSIZE to a number above 1; tests that compare the SQL text may then differ.
+        /// </summary>
+        public static int TestBatchSize { get; } =
+            int.TryParse(Environment.GetEnvironmentVariable("SERIOS_TEST_BATCHSIZE"), out var size) && size > 0 ? size : 1;
+
+        protected override int DefaultBatchSize => TestBatchSize;
 
         /// <summary>SQLite pages with LIMIT / OFFSET rather than TOP and OFFSET ... FETCH.</summary>
         protected override string FormatSelect(string selectList, bool distinct, string fromAndWhere, string? orderBy, int skip, int? take)

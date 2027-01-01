@@ -643,6 +643,18 @@ What happens for each kind of key:
 | Composite (two or more `[Key]`) | **all** key columns included | nothing to read back |
 | No `[Key]` at all (legacy entity) | assumes a generated key named `{TypeName}_ID` | value read back into that property |
 
+#### Saving in batches
+
+`SubmitChanges` sends runs of inserts, updates or deletes that do not depend on each other as one command instead of one round trip per row. On SQL Server this is on by default, 100 statements to a command (and never more than 2,000 parameters, under SQL Server's limit of 2,100):
+
+```csharp
+dc.BatchSize = 250;   // the most statements in one command; 1 turns batching off
+```
+
+Generated keys, concurrency checks and conflicts work as they do row by row: each inserted entity gets its own key, and a conflict names the entity that caused it. Rows that cannot join a batch are saved one at a time: entities with an `InsertX`/`UpdateX`/`DeleteX` override or a stored-procedure mapping, entities with columns the database generates that are read back after the write (`[Timestamp]`, computed columns), and an insert whose key a later insert in the same run needs.
+
+For another database, batching is off unless you turn it on: the provider must accept several statements in one command. Override `GetGeneratedKeySql()` and `GetRowCountSql()` (SQLite: `SELECT last_insert_rowid()` and `SELECT changes()`) and set `BatchSize`, or override `DefaultBatchSize`.
+
 ### 6. Update rows
 
 Load, modify, save. There is no explicit "update" call.
