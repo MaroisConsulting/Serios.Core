@@ -1823,6 +1823,181 @@ namespace Serios.Core
         /// </remarks>
         public virtual void SubmitChanges(ConflictMode failureMode)
         {
+            var state = PrepareSubmit();
+            if (state is null)
+                return;
+
+            // Open the connection (and join any ambient transaction) for the
+            // whole pass; it is released when this method returns.
+            using var lease = UseConnection();
+
+            // Which transaction the statements run in, in LINQ to SQL's order
+            // of preference: an explicit local one; else an ambient
+            // TransactionScope, which the connection has just been enlisted in
+            // and which the caller completes or abandons; else one this call
+            // creates, commits and rolls back itself.
+            IDbTransaction? ownedTx = null;
+            IDbTransaction? tx = _transaction;
+            if (tx is null && System.Transactions.Transaction.Current is null)
+            {
+                ownedTx = _conn.BeginTransaction();
+                tx = ownedTx;
+                _autoTransaction = ownedTx;
+            }
+
+            try
+            {
+                // ExecuteDynamicInsert / Update / Delete run in this transaction.
+                _submitTransaction = tx;
+                _submitting = true;
+
+                // A new entity whose navigation points at an already-saved
+                // parent takes its FK from that parent.
+                SyncForeignKeysFromSavedParents(_inserts);
+
+                var orderedChanges = state.Ordered;
+
+                for (int index = 0; index < orderedChanges.Count; index++)
+                {
+                    var (entity, action) = orderedChanges[index];
+
+                    // Several statements of one kind that do not depend on each other go to the
+                    // database as one command (see BatchSize).
+                    if (BatchSize > 1 && CollectBatch(orderedChanges, index, state.Dependents, state.Validated, tx, out int consumed) is { } batch)
+                    {
+                        state.Attempted += ExecuteBatch(batch, tx, failureMode, state.Dependents, state.Conflicts);
+                        index += consumed - 1;
+
+                        if (state.Conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
+                            break;
+
+                        continue;
+                    }
+
+                    try
+                    {
+                        switch (action)
+                        {
+                            case ChangeAction.Insert:
+                                if (!RunOverride(ChangeAction.Insert, entity))
+                                    ExecuteInsert(entity, tx);
+
+                                // Now that this entity has its real (possibly database-generated)
+                                // key, propagate it into the FK column of any entity - not yet
+                                // inserted, or already tracked - that references it via a
+                                // navigation property assigned in memory. Those all come
+                                // later in the list.
+                                SyncForeignKeysAfterInsert(entity, state.Dependents);
+
+                                CaptureGeneratedValues(entity, tx, state.PendingTokens, afterInsert: true);
+                                break;
+
+                            case ChangeAction.Update:
+                                if (!entity.IsDirty)
+                                    break;
+
+                                if (state.Validated.Add(entity))
+                                    entity.RaiseValidate(ChangeAction.Update);
+
+                                state.Attempted++;
+
+                                // After an override, generated columns (a rowversion) are read back
+                                // whether or not it used ExecuteDynamicUpdate.
+                                bool updated = RunOverride(ChangeAction.Update, entity) || ExecuteUpdate(entity, tx);
+
+                                if (updated)
+                                    CaptureGeneratedValues(entity, tx, state.PendingTokens, afterInsert: false);
+                                break;
+
+                            case ChangeAction.Delete:
+                                state.Attempted++;
+                                if (!RunOverride(ChangeAction.Delete, entity))
+                                    ExecuteDelete(entity, tx);
+                                break;
+                        }
+                    }
+                    catch (ChangeConflictException)
+                    {
+                        // The statement affected no row. Note it; whether the
+                        // pass goes on depends on the conflict mode.
+                        state.Conflicts.Add(new ObjectChangeConflict(this, entity));
+                    }
+
+                    if (state.Conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
+                        break;
+                }
+
+                // Thrown inside the try, so the catch below undoes the
+                // in-memory side effects and rolls the transaction back.
+                ThrowIfConflicts(state);
+
+                ownedTx?.Commit();
+            }
+            catch
+            {
+                // Undo the in-memory side effects that can already have
+                // happened before a later step failed: a generated key value
+                // ExecuteInsert wrote into a successfully-inserted entity, and
+                // any FK value SyncForeignKeysAfterInsert propagated from it
+                // into another pending entity.
+                RestoreInsertState(state.OriginalState);
+
+                if (ownedTx is not null)
+                {
+                    try { ownedTx.Rollback(); }
+                    catch { /* keep the original exception, not a secondary rollback failure */ }
+                }
+
+                throw;
+            }
+            finally
+            {
+                _submitting = false;
+                _submitTransaction = null;
+                _autoTransaction = null;
+                ownedTx?.Dispose();
+            }
+
+            FinishSubmit(state);
+        }
+
+        /// <summary>
+        /// Everything a save works out and keeps between its steps: the changes in the order they run, what
+        /// has been validated, what to put back if the save fails, and what went wrong so far.
+        /// </summary>
+        private sealed class SubmitState
+        {
+            /// <summary>Every change, in the order the statements must run.</summary>
+            public List<(BaseEntity Entity, ChangeAction Action)> Ordered = null!;
+
+            /// <summary>The entities whose foreign key takes a new entity's generated key.</summary>
+            public Dictionary<BaseEntity, List<KeyLink>> Dependents = null!;
+
+            /// <summary>The entities that were dirty when the save started, plus the tracked dependents.</summary>
+            public List<BaseEntity> Dirty = null!;
+
+            /// <summary>The entities OnValidate has been raised for.</summary>
+            public HashSet<BaseEntity> Validated = null!;
+
+            /// <summary>What to put back on an insert candidate if the save fails.</summary>
+            public Dictionary<BaseEntity, Dictionary<string, object?>> OriginalState = null!;
+
+            /// <summary>Generated values read back, held until the save has committed.</summary>
+            public List<(BaseEntity Entity, Dictionary<string, object?> Values)> PendingTokens = new();
+
+            /// <summary>The conflicts found so far.</summary>
+            public List<ObjectChangeConflict> Conflicts = new();
+
+            /// <summary>How many UPDATEs and DELETEs were tried.</summary>
+            public int Attempted;
+        }
+
+        /// <summary>
+        /// The part of a save that needs no database: works out what has to be written and in which order, and
+        /// validates it. Returns null when there is nothing to save.
+        /// </summary>
+        private SubmitState? PrepareSubmit()
+        {
             ThrowIfDisposed();
             ThrowIfReadOnly();
 
@@ -1860,7 +2035,7 @@ namespace Serios.Core
             }
 
             if (_inserts.Count == 0 && _deletes.Count == 0 && dirty.Count == 0)
-                return;
+                return null;
 
             var dependents = BuildDependents(_inserts, collectionLinks);
 
@@ -1924,160 +2099,42 @@ namespace Serios.Core
             foreach (var entity in trackedDependents)
                 originalState[entity] = CaptureInsertState(entity);
 
-            var pendingTokens = new List<(BaseEntity Entity, Dictionary<string, object?> Values)>();
-
-            // Conflicts found in this pass, and how many UPDATEs/DELETEs were tried.
-            var conflicts = new List<ObjectChangeConflict>();
-            int attempted = 0;
-
-            // Open the connection (and join any ambient transaction) for the
-            // whole pass; it is released when this method returns.
-            using var lease = UseConnection();
-
-            // Which transaction the statements run in, in LINQ to SQL's order
-            // of preference: an explicit local one; else an ambient
-            // TransactionScope, which the connection has just been enlisted in
-            // and which the caller completes or abandons; else one this call
-            // creates, commits and rolls back itself.
-            IDbTransaction? ownedTx = null;
-            IDbTransaction? tx;
-            if (_transaction is not null)
+            return new SubmitState
             {
-                tx = _transaction;
-            }
-            else if (System.Transactions.Transaction.Current is not null)
-            {
-                tx = null;
-            }
-            else
-            {
-                ownedTx = _conn.BeginTransaction();
-                tx = ownedTx;
-                _autoTransaction = ownedTx;
-            }
+                Ordered = orderedChanges,
+                Dependents = dependents,
+                Dirty = dirty,
+                Validated = validated,
+                OriginalState = originalState,
+            };
+        }
 
-            try
-            {
-                // ExecuteDynamicInsert / Update / Delete run in this transaction.
-                _submitTransaction = tx;
-                _submitting = true;
+        /// <summary>
+        /// Throws if any statement of the save found its row changed or gone. The entities concerned are put
+        /// in <see cref="ChangeConflicts"/> first.
+        /// </summary>
+        /// <param name="state">The save in progress.</param>
+        private void ThrowIfConflicts(SubmitState state)
+        {
+            var conflicts = state.Conflicts;
+            if (conflicts.Count == 0)
+                return;
 
-                // A new entity whose navigation points at an already-saved
-                // parent takes its FK from that parent.
-                SyncForeignKeysFromSavedParents(_inserts);
+            ChangeConflicts.Fill(conflicts);
 
-                for (int index = 0; index < orderedChanges.Count; index++)
-                {
-                    var (entity, action) = orderedChanges[index];
+            var hint = DateTimeConflictHint(conflicts.Select(c => c.Object));
+            throw state.Attempted <= 1
+                ? new ChangeConflictException(ChangeConflictException.StandardMessage + hint)
+                : new ChangeConflictException($"{conflicts.Count} of {state.Attempted} updates failed." + hint);
+        }
 
-                    // Several statements of one kind that do not depend on each other go to the
-                    // database as one command (see BatchSize).
-                    if (BatchSize > 1 && CollectBatch(orderedChanges, index, dependents, validated, tx, out int consumed) is { } batch)
-                    {
-                        attempted += ExecuteBatch(batch, tx, failureMode, dependents, conflicts);
-                        index += consumed - 1;
-
-                        if (conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
-                            break;
-
-                        continue;
-                    }
-
-                    try
-                    {
-                        switch (action)
-                        {
-                            case ChangeAction.Insert:
-                                if (!RunOverride(ChangeAction.Insert, entity))
-                                    ExecuteInsert(entity, tx);
-
-                                // Now that this entity has its real (possibly database-generated)
-                                // key, propagate it into the FK column of any entity - not yet
-                                // inserted, or already tracked - that references it via a
-                                // navigation property assigned in memory. Those all come
-                                // later in the list.
-                                SyncForeignKeysAfterInsert(entity, dependents);
-
-                                CaptureGeneratedValues(entity, tx, pendingTokens, afterInsert: true);
-                                break;
-
-                            case ChangeAction.Update:
-                                if (!entity.IsDirty)
-                                    break;
-
-                                if (validated.Add(entity))
-                                    entity.RaiseValidate(ChangeAction.Update);
-
-                                attempted++;
-
-                                // After an override, generated columns (a rowversion) are read back
-                                // whether or not it used ExecuteDynamicUpdate.
-                                bool updated = RunOverride(ChangeAction.Update, entity) || ExecuteUpdate(entity, tx);
-
-                                if (updated)
-                                    CaptureGeneratedValues(entity, tx, pendingTokens, afterInsert: false);
-                                break;
-
-                            case ChangeAction.Delete:
-                                attempted++;
-                                if (!RunOverride(ChangeAction.Delete, entity))
-                                    ExecuteDelete(entity, tx);
-                                break;
-                        }
-                    }
-                    catch (ChangeConflictException)
-                    {
-                        // The statement affected no row. Note it; whether the
-                        // pass goes on depends on the conflict mode.
-                        conflicts.Add(new ObjectChangeConflict(this, entity));
-                    }
-
-                    if (conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
-                        break;
-                }
-
-                if (conflicts.Count > 0)
-                {
-                    // Thrown inside the try, so the catch below undoes the
-                    // in-memory side effects and rolls the transaction back.
-                    ChangeConflicts.Fill(conflicts);
-
-                    var hint = DateTimeConflictHint(conflicts.Select(c => c.Object));
-                    throw attempted <= 1
-                        ? new ChangeConflictException(ChangeConflictException.StandardMessage + hint)
-                        : new ChangeConflictException($"{conflicts.Count} of {attempted} updates failed." + hint);
-                }
-
-                ownedTx?.Commit();
-            }
-            catch
-            {
-                // Undo the in-memory side effects that can already have
-                // happened before a later step failed: a generated key value
-                // ExecuteInsert wrote into a successfully-inserted entity, and
-                // any FK value SyncForeignKeysAfterInsert propagated from it
-                // into another pending entity.
-                RestoreInsertState(originalState);
-
-                if (ownedTx is not null)
-                {
-                    try { ownedTx.Rollback(); }
-                    catch { /* keep the original exception, not a secondary rollback failure */ }
-                }
-
-                throw;
-            }
-            finally
-            {
-                _submitting = false;
-                _submitTransaction = null;
-                _autoTransaction = null;
-                ownedTx?.Dispose();
-            }
-
-            // Only now that everything above has actually succeeded do we
-            // update in-memory tracking state.
-            foreach (var (entity, values) in pendingTokens)
+        /// <summary>
+        /// What follows a save that has succeeded: only now is the in-memory tracking state brought up to date.
+        /// </summary>
+        /// <param name="state">The save that was made.</param>
+        private void FinishSubmit(SubmitState state)
+        {
+            foreach (var (entity, values) in state.PendingTokens)
                 ApplyGeneratedValues(entity, values);
 
             if (_deletes.Count > 0)
@@ -2094,7 +2151,7 @@ namespace Serios.Core
             foreach (var entity in _inserts)
                 TrackCore(entity);
 
-            foreach (var entity in dirty)
+            foreach (var entity in state.Dirty)
                 entity.TakeSnapshot();
 
             _inserts.Clear();

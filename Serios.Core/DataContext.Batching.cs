@@ -236,12 +236,8 @@ namespace Serios.Core
             {
                 var results = new object?[items.Count];
 
-                using (var batch = CreateCommand())
+                using (var batch = CreateBatchCommand(items, tx))
                 {
-                    batch.Transaction = tx;
-                    batch.CommandType = CommandType.Text;
-                    batch.CommandText = BuildBatchText(batch, items);
-
                     LogCommand(batch);
 
                     using var reader = batch.ExecuteReader();
@@ -251,49 +247,161 @@ namespace Serios.Core
                         results[i] = reader.Read() ? reader.GetValue(0) : null;
 
                         if (i < items.Count - 1 && !reader.NextResult())
-                            throw new InvalidOperationException(
-                                $"The database returned {i + 1} results for a batch of {items.Count} statements. " +
-                                "A context that saves in batches needs a provider that returns one result set per statement; set BatchSize to 1 to turn batching off.");
+                            throw TooFewResults(i + 1, items.Count);
                     }
                 }
 
-                int attempted = 0;
-
-                for (int i = 0; i < items.Count; i++)
-                {
-                    var item = items[i];
-
-                    switch (item.Action)
-                    {
-                        case ChangeAction.Insert:
-                            ApplyGeneratedKey(item.Entity, item.KeyProperty, item.ReturnsKey ? results[i] : null);
-                            SyncForeignKeysAfterInsert(item.Entity, dependents);
-                            break;
-
-                        case ChangeAction.Update:
-                            attempted++;
-                            if (RowCount(results[i]) == 0)
-                                conflicts.Add(new ObjectChangeConflict(this, item.Entity));
-                            break;
-
-                        default:
-                            attempted++;
-                            if (RowCount(results[i]) == 0 && RowExists(item.Entity, tx))
-                                conflicts.Add(new ObjectChangeConflict(this, item.Entity));
-                            break;
-                    }
-
-                    if (conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
-                        break;
-                }
-
-                return attempted;
+                return ApplyBatchResults(items, results, i => RowExists(items[i].Entity, tx), failureMode, dependents, conflicts);
             }
             finally
             {
                 foreach (var item in items)
                     item.Command.Dispose();
             }
+        }
+
+        /// <summary>The async twin of <see cref="ExecuteBatch"/>: the command and its results are awaited.</summary>
+        /// <param name="items">The statements, in order.</param>
+        /// <param name="tx">The transaction the command runs in.</param>
+        /// <param name="failureMode">Whether to stop at the first conflict.</param>
+        /// <param name="dependents">The entities whose foreign key takes a new entity's generated key.</param>
+        /// <param name="conflicts">Where the conflicts found are added.</param>
+        /// <param name="cancellationToken">Cancels the command.</param>
+        private async Task<int> ExecuteBatchAsync(
+            List<BatchItem> items,
+            IDbTransaction? tx,
+            ConflictMode failureMode,
+            Dictionary<BaseEntity, List<KeyLink>> dependents,
+            List<ObjectChangeConflict> conflicts,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var results = new object?[items.Count];
+
+                using (var batch = CreateBatchCommand(items, tx))
+                {
+                    LogCommand(batch);
+
+                    if (batch is System.Data.Common.DbCommand dbCommand)
+                    {
+                        using var reader = await dbCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            results[i] = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetValue(0) : null;
+
+                            if (i < items.Count - 1 && !await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
+                                throw TooFewResults(i + 1, items.Count);
+                        }
+                    }
+                    else
+                    {
+                        using var reader = batch.ExecuteReader();
+
+                        for (int i = 0; i < items.Count; i++)
+                        {
+                            results[i] = reader.Read() ? reader.GetValue(0) : null;
+
+                            if (i < items.Count - 1 && !reader.NextResult())
+                                throw TooFewResults(i + 1, items.Count);
+                        }
+                    }
+                }
+
+                // A delete that matched no row is a conflict only if the row is still there.
+                var exists = new bool[items.Count];
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (items[i].Action == ChangeAction.Delete && RowCount(results[i]) == 0)
+                        exists[i] = await RowExistsAsync(items[i].Entity, tx, cancellationToken).ConfigureAwait(false);
+                }
+
+                return ApplyBatchResults(items, results, i => exists[i], failureMode, dependents, conflicts);
+            }
+            finally
+            {
+                foreach (var item in items)
+                    item.Command.Dispose();
+            }
+        }
+
+        /// <summary>Builds the one command a batch runs as. The caller disposes it.</summary>
+        /// <param name="items">The statements, in order.</param>
+        /// <param name="tx">The transaction the command runs in.</param>
+        private IDbCommand CreateBatchCommand(List<BatchItem> items, IDbTransaction? tx)
+        {
+            var batch = CreateCommand();
+            try
+            {
+                batch.Transaction = tx;
+                batch.CommandType = CommandType.Text;
+                batch.CommandText = BuildBatchText(batch, items);
+                return batch;
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>The error for a database that returned fewer results than a batch has statements.</summary>
+        /// <param name="returned">How many results came back.</param>
+        /// <param name="expected">How many statements the batch has.</param>
+        private static InvalidOperationException TooFewResults(int returned, int expected) =>
+            new($"The database returned {returned} results for a batch of {expected} statements. " +
+                "A context that saves in batches needs a provider that returns one result set per statement; set BatchSize to 1 to turn batching off.");
+
+        /// <summary>
+        /// Applies what a batch returned: generated keys onto the inserted entities, and a conflict for every
+        /// update or delete that matched no row. Returns how many updates and deletes were attempted.
+        /// </summary>
+        /// <param name="items">The statements, in order.</param>
+        /// <param name="results">The one value each statement returned.</param>
+        /// <param name="rowExists">Whether the row of the delete at an index is still there.</param>
+        /// <param name="failureMode">Whether to stop at the first conflict.</param>
+        /// <param name="dependents">The entities whose foreign key takes a new entity's generated key.</param>
+        /// <param name="conflicts">Where the conflicts found are added.</param>
+        private int ApplyBatchResults(
+            List<BatchItem> items,
+            object?[] results,
+            Func<int, bool> rowExists,
+            ConflictMode failureMode,
+            Dictionary<BaseEntity, List<KeyLink>> dependents,
+            List<ObjectChangeConflict> conflicts)
+        {
+            int attempted = 0;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+
+                switch (item.Action)
+                {
+                    case ChangeAction.Insert:
+                        ApplyGeneratedKey(item.Entity, item.KeyProperty, item.ReturnsKey ? results[i] : null);
+                        SyncForeignKeysAfterInsert(item.Entity, dependents);
+                        break;
+
+                    case ChangeAction.Update:
+                        attempted++;
+                        if (RowCount(results[i]) == 0)
+                            conflicts.Add(new ObjectChangeConflict(this, item.Entity));
+                        break;
+
+                    default:
+                        attempted++;
+                        if (RowCount(results[i]) == 0 && rowExists(i))
+                            conflicts.Add(new ObjectChangeConflict(this, item.Entity));
+                        break;
+                }
+
+                if (conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
+                    break;
+            }
+
+            return attempted;
         }
 
         /// <summary>

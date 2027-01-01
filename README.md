@@ -556,7 +556,7 @@ Things to know:
 - A context is not thread-safe. Await one operation before starting the next on the same context.
 - Rows that **load options** (`LoadWith`, `AssociateWith`) fetch, and **navigation properties that load lazily**, are still read synchronously. For fully non-blocking reads, project what you need in the query itself.
 - To run async queries inside a `TransactionScope`, create the scope with `TransactionScopeAsyncFlowOption.Enabled`, or the transaction does not follow the code past an `await`.
-- `SubmitChanges` has no async version yet.
+- Saving has an async twin too: `await dc.SubmitChangesAsync(ct)` (and `SubmitChangesAsync(ConflictMode, ct)`). It works out the changes and sends the statements exactly as `SubmitChanges` does, batched as `BatchSize` says, and commits or rolls back the transaction it starts without blocking. Overridden `InsertX`/`UpdateX`/`DeleteX` methods, stored-procedure mappings and your `OnValidate` hooks run synchronously, and a derived context that overrides `SubmitChanges(ConflictMode)` is not called by it. Cancelling rolls the save back.
 
 #### Identity map
 
