@@ -1966,8 +1966,23 @@ namespace Serios.Core
                 // parent takes its FK from that parent.
                 SyncForeignKeysFromSavedParents(_inserts);
 
-                foreach (var (entity, action) in orderedChanges)
+                for (int index = 0; index < orderedChanges.Count; index++)
                 {
+                    var (entity, action) = orderedChanges[index];
+
+                    // Several statements of one kind that do not depend on each other go to the
+                    // database as one command (see BatchSize).
+                    if (BatchSize > 1 && CollectBatch(orderedChanges, index, dependents, validated, tx, out int consumed) is { } batch)
+                    {
+                        attempted += ExecuteBatch(batch, tx, failureMode, dependents, conflicts);
+                        index += consumed - 1;
+
+                        if (conflicts.Count > 0 && failureMode == ConflictMode.FailOnFirstConflict)
+                            break;
+
+                        continue;
+                    }
+
                     try
                     {
                         switch (action)
@@ -3409,7 +3424,30 @@ namespace Serios.Core
                 return;
             }
 
-            var props = GetInsertParameterProperties(entity, out bool isSingleGeneratedKey, out var generatedKeyProp);
+            using var cmd = BuildInsertCommand(entity, tx, out bool isSingleGeneratedKey, out var generatedKeyProp);
+
+            LogCommand(cmd);
+
+            if (!isSingleGeneratedKey)
+            {
+                cmd.ExecuteNonQuery();
+                return;
+            }
+
+            ApplyGeneratedKey(entity, generatedKeyProp, cmd.ExecuteScalar());
+        }
+
+        /// <summary>
+        /// Builds the INSERT command of an entity (followed by the read-back of its generated key, when it
+        /// has one) without running it. The caller disposes the command.
+        /// </summary>
+        /// <param name="entity">The entity to insert.</param>
+        /// <param name="tx">The transaction to execute within.</param>
+        /// <param name="isSingleGeneratedKey">True if the command ends by returning the generated key.</param>
+        /// <param name="generatedKeyProp">The key property the returned value belongs to, if any.</param>
+        private IDbCommand BuildInsertCommand(BaseEntity entity, IDbTransaction? tx, out bool isSingleGeneratedKey, out PropertyInfo? generatedKeyProp)
+        {
+            var props = GetInsertParameterProperties(entity, out isSingleGeneratedKey, out generatedKeyProp);
             var meta = EntityMetadata.For(entity.GetType());
             var table = meta.TableName;
 
@@ -3422,23 +3460,30 @@ namespace Serios.Core
                 ? $"{insert}; {GetGeneratedKeySql()};"
                 : $"{insert};";
 
-            using var cmd = CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = sql;
-
-            foreach (var prop in props)
-                AddParameter(cmd, $"@{prop.Name}", prop.GetValue(entity), prop);
-
-            LogCommand(cmd);
-
-            if (!isSingleGeneratedKey)
+            var cmd = CreateCommand();
+            try
             {
-                cmd.ExecuteNonQuery();
-                return;
+                cmd.Transaction = tx;
+                cmd.CommandText = sql;
+
+                foreach (var prop in props)
+                    AddParameter(cmd, $"@{prop.Name}", prop.GetValue(entity), prop);
+
+                return cmd;
             }
+            catch
+            {
+                cmd.Dispose();
+                throw;
+            }
+        }
 
-            var result = cmd.ExecuteScalar();
-
+        /// <summary>Writes the key the database generated for an INSERT into the entity.</summary>
+        /// <param name="entity">The entity that was inserted.</param>
+        /// <param name="generatedKeyProp">Its generated key property, if any.</param>
+        /// <param name="result">What the key read-back returned.</param>
+        private static void ApplyGeneratedKey(BaseEntity entity, PropertyInfo? generatedKeyProp, object? result)
+        {
             // NULL means this column has no identity constraint after all,
             // despite being treated as generated - nothing to read back, entity
             // already has whatever value the caller set.
@@ -3585,24 +3630,7 @@ namespace Serios.Core
                 return true;
             }
 
-            var meta = EntityMetadata.For(entity.GetType());
-            var setClause = string.Join(", ", changed.Select(p => $"{meta.Column(p)} = @{p}"));
-
-            using var cmd = CreateCommand();
-            cmd.Transaction = tx;
-
-            var whereClause = BuildRowWhereClause(entity, cmd);
-            whereClause = AppendUpdateCheck(entity, cmd, whereClause);
-
-            cmd.CommandText = $"UPDATE {GetTableName(entity.GetType())} " +
-                               $"SET {setClause} " +
-                               $"WHERE {whereClause}";
-
-            foreach (var propName in changed)
-            {
-                var prop = entity.GetType().GetProperty(propName)!;
-                AddParameter(cmd, $"@{propName}", prop.GetValue(entity), prop);
-            }
+            using var cmd = BuildUpdateCommand(entity, changed, tx);
 
             LogCommand(cmd);
             int rowsAffected = cmd.ExecuteNonQuery();
@@ -3612,6 +3640,42 @@ namespace Serios.Core
                 throw new ChangeConflictException();
 
             return true;
+        }
+
+        /// <summary>Builds the UPDATE command of an entity's changed properties without running it. The caller disposes it.</summary>
+        /// <param name="entity">The dirty entity to update.</param>
+        /// <param name="changed">The names of the changed properties.</param>
+        /// <param name="tx">The transaction to execute within.</param>
+        private IDbCommand BuildUpdateCommand(BaseEntity entity, List<string> changed, IDbTransaction? tx)
+        {
+            var meta = EntityMetadata.For(entity.GetType());
+            var setClause = string.Join(", ", changed.Select(p => $"{meta.Column(p)} = @{p}"));
+
+            var cmd = CreateCommand();
+            try
+            {
+                cmd.Transaction = tx;
+
+                var whereClause = BuildRowWhereClause(entity, cmd);
+                whereClause = AppendUpdateCheck(entity, cmd, whereClause);
+
+                cmd.CommandText = $"UPDATE {GetTableName(entity.GetType())} " +
+                                   $"SET {setClause} " +
+                                   $"WHERE {whereClause}";
+
+                foreach (var propName in changed)
+                {
+                    var prop = entity.GetType().GetProperty(propName)!;
+                    AddParameter(cmd, $"@{propName}", prop.GetValue(entity), prop);
+                }
+
+                return cmd;
+            }
+            catch
+            {
+                cmd.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
@@ -3671,18 +3735,36 @@ namespace Serios.Core
                 return;
             }
 
-            using var cmd = CreateCommand();
-            cmd.Transaction = tx;
-
-            var whereClause = BuildRowWhereClause(entity, cmd);
-            whereClause = AppendUpdateCheck(entity, cmd, whereClause);
-            cmd.CommandText = $"DELETE FROM {GetTableName(entity.GetType())} WHERE {whereClause}";
+            using var cmd = BuildDeleteCommand(entity, tx);
 
             LogCommand(cmd);
             int rowsAffected = cmd.ExecuteNonQuery();
 
             if (rowsAffected == 0 && RowExists(entity, tx))
                 throw new ChangeConflictException();
+        }
+
+        /// <summary>Builds the DELETE command of an entity without running it. The caller disposes it.</summary>
+        /// <param name="entity">The entity to delete.</param>
+        /// <param name="tx">The transaction to execute within.</param>
+        private IDbCommand BuildDeleteCommand(BaseEntity entity, IDbTransaction? tx)
+        {
+            var cmd = CreateCommand();
+            try
+            {
+                cmd.Transaction = tx;
+
+                var whereClause = BuildRowWhereClause(entity, cmd);
+                whereClause = AppendUpdateCheck(entity, cmd, whereClause);
+                cmd.CommandText = $"DELETE FROM {GetTableName(entity.GetType())} WHERE {whereClause}";
+
+                return cmd;
+            }
+            catch
+            {
+                cmd.Dispose();
+                throw;
+            }
         }
 
         /// <summary>
